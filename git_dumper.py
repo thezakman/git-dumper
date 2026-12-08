@@ -11,6 +11,7 @@ import sys
 import time
 import traceback
 import urllib.parse
+from importlib.metadata import PackageNotFoundError, version
 import bs4
 import dulwich.index
 import dulwich.objects
@@ -26,6 +27,14 @@ from rich.progress import (
     TextColumn,
     TimeElapsedColumn,
 )
+from rich_argparse import RawDescriptionRichHelpFormatter
+
+
+BANNER = r"""
+ ____  __ _____    _____ __ __ ___  __  _____ _____ _____
+(( ___ ||  ||   _  ||  ) || || || \/ || ||_// ||==  ||_//
+ \_|| ||  ||      ||_// \_// ||    || ||    ||___ || \
+""".strip("\n")
 
 
 _COLOR_ENABLED = (
@@ -168,6 +177,24 @@ def print_skipped(filepath):
         printf("  %s  %s\n", styled("skip", Color.DIM), filepath)
 
 
+def package_version():
+    try:
+        return version("git-dumper")
+    except PackageNotFoundError:
+        return "source"
+
+
+def progress_item(task):
+    value = str(task).rstrip("/") or str(task)
+    if re.fullmatch(r"[0-9a-f]{40}", value):
+        value = "%s/%s" % (value[:2], value[2:])
+    else:
+        value = os.path.basename(value) or value
+    if len(value) > 48:
+        value = "%s…%s" % (value[:22], value[-25:])
+    return value
+
+
 def is_html(response):
     """ Return True if the response is a HTML webpage """
     return (
@@ -285,6 +312,7 @@ class Worker(multiprocessing.Process):
             if task is None:  # end signal
                 return
 
+            self.tasks_done.put(("started", task, None, False))
             try:
                 result = self.do_task(task, *self.args)
                 failed = False
@@ -302,7 +330,7 @@ class Worker(multiprocessing.Process):
                 result, list
             ), "do_task() should return a list of tasks"
 
-            self.tasks_done.put((result, failed))
+            self.tasks_done.put(("finished", task, result, failed))
 
     def init(self, *args):
         raise NotImplementedError
@@ -355,7 +383,7 @@ def process_tasks(
     # collect task results
     progress = Progress(
         SpinnerColumn(style="cyan"),
-        TextColumn("[progress.description]{task.description}"),
+        TextColumn("{task.description}", markup=False),
         BarColumn(
             bar_width=None,
             style="blue",
@@ -375,9 +403,22 @@ def process_tasks(
     num_processed_tasks = 0
     num_failed_tasks = 0
     with progress:
-        progress_task = progress.add_task(description, total=num_total_tasks)
+        progress_task = progress.add_task(
+            "%s […]" % description,
+            total=num_total_tasks,
+        )
         while num_pending_tasks > 0:
-            task_result, failed = tasks_done.get(block=True)
+            event, completed_task, task_result, failed = tasks_done.get(block=True)
+            progress.update(
+                progress_task,
+                description="%s [%s]" % (
+                    description,
+                    progress_item(completed_task),
+                ),
+            )
+            if event == "started":
+                continue
+
             num_pending_tasks -= 1
             num_processed_tasks += 1
             num_failed_tasks += int(failed)
@@ -738,7 +779,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
             RecursiveDownloadWorker,
             jobs,
             args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
-            description="Downloading repository",
+            description="Downloading",
         )
         checkout_result = checkout_repository(directory, environment)
         print_summary(
@@ -775,7 +816,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         DownloadWorker,
         jobs,
         args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
-        description="Downloading common files",
+        description="Downloading",
     )
 
     # find refs
@@ -846,7 +887,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         FindRefsWorker,
         jobs,
         args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
-        description="Discovering references",
+        description="Discovering",
     )
 
     # find packs
@@ -870,7 +911,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         DownloadWorker,
         jobs,
         args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
-        description="Downloading packs",
+        description="Downloading",
     )
 
     # find objects
@@ -950,7 +991,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         jobs,
         args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
         tasks_done=packed_objs,
-        description="Downloading objects",
+        description="Downloading",
     )
 
     checkout_result = checkout_repository(directory, environment)
@@ -964,80 +1005,128 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        usage="git-dumper [options] URL DIR",
-        description="Dump a git repository from a website.",
+    if "--no-color" in sys.argv[1:]:
+        os.environ["NO_COLOR"] = "1"
+
+    RawDescriptionRichHelpFormatter.help_markup = True
+    RawDescriptionRichHelpFormatter.text_markup = True
+    RawDescriptionRichHelpFormatter.group_name_formatter = staticmethod(
+        lambda name: "HTTP" if name == "HTTP" else name.title()
     )
-    parser.add_argument("url", metavar="URL", help="url")
+    RawDescriptionRichHelpFormatter.styles["argparse.prog"] = "bold cyan"
+    RawDescriptionRichHelpFormatter.styles["argparse.groups"] = "bold cyan"
+    RawDescriptionRichHelpFormatter.styles["argparse.args"] = "bold yellow"
+    RawDescriptionRichHelpFormatter.styles["argparse.metavar"] = "bold magenta"
+
+    parser = argparse.ArgumentParser(
+        usage="%(prog)s [OPTIONS] URL DIR",
+        description=(
+            "[bold cyan]%s\n[/]\n"
+            "[dim]Recover an exposed Git repository from a web server.[/]"
+        ) % BANNER,
+        epilog=(
+            "[bold]Examples[/]\n"
+            "  git-dumper https://example.com project\n"
+            "  git-dumper --proxy 127.0.0.1:8080 https://example.com project"
+        ),
+        formatter_class=RawDescriptionRichHelpFormatter,
+        add_help=False,
+    )
+    parser.add_argument("url", metavar="URL", help="target website URL")
     parser.add_argument("directory", metavar="DIR", help="output directory")
-    parser.add_argument("--proxy", help="use the specified proxy")
-    parser.add_argument(
+
+    general = parser.add_argument_group("General")
+    general.add_argument(
+        "-h",
+        "--help",
+        action="help",
+        help="show this help message and exit",
+    )
+    general.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {package_version()}",
+        help="show version and exit",
+    )
+
+    http = parser.add_argument_group("HTTP")
+    http.add_argument("--proxy", help="proxy, e.g. 127.0.0.1:8080 or socks5:host:port")
+    http.add_argument(
         "-X",
         "--method",
         type=str,
         default="GET",
-        help="HTTP method to use for all requests (e.g. GET, POST)",
+        help="HTTP method for every request (default: GET)",
     )
-    parser.add_argument(
+    http.add_argument(
         "--any-status",
         action="store_true",
-        help="accept any HTTP status code as long as the body is non-empty "
-        "and not HTML (e.g. targets that return 500 but still serve content)",
+        help="accept non-200 responses with a non-empty, non-HTML body",
     )
-    parser.add_argument("--client-cert-p12", help="client certificate in PKCS#12")
-    parser.add_argument("--client-cert-p12-password", help="password for the client certificate")
-    parser.add_argument(
+    http.add_argument("--client-cert-p12", metavar="FILE", help="PKCS#12 client certificate")
+    http.add_argument(
+        "--client-cert-p12-password",
+        metavar="PASSWORD",
+        help="password for the client certificate",
+    )
+    http.add_argument(
+        "-u",
+        "--user-agent",
+        default="Mozilla/5.0 (Windows NT 10.0; rv:78.0) Gecko/20100101 Firefox/78.0",
+        help="User-Agent header",
+    )
+    http.add_argument(
+        "-H",
+        "--header",
+        action="append",
+        metavar="NAME=VALUE",
+        help="additional HTTP header; repeatable",
+    )
+
+    performance = parser.add_argument_group("Performance")
+    performance.add_argument(
         "-j",
         "--jobs",
         type=int,
         default=10,
-        help="number of simultaneous requests",
+        help="simultaneous requests (default: 10)",
     )
-    parser.add_argument(
+    performance.add_argument(
         "-r",
         "--retry",
         type=int,
         default=3,
-        help="number of request attempts before giving up",
+        help="request attempts before giving up (default: 3)",
     )
-    parser.add_argument(
+    performance.add_argument(
         "-t",
         "--timeout",
         type=int,
         default=3,
-        help="maximum time in seconds before giving up",
+        help="request timeout in seconds (default: 3)",
     )
-    parser.add_argument(
-        "-u",
-        "--user-agent",
-        type=str,
-        default="Mozilla/5.0 (Windows NT 10.0; rv:78.0) Gecko/20100101 Firefox/78.0",
-        help="user-agent to use for requests",
-    )
-    parser.add_argument(
-        "-H",
-        "--header",
-        type=str,
-        action="append",
-        help="additional http headers, e.g `NAME=VALUE`",
-    )
-    parser.add_argument(
+
+    discovery = parser.add_argument_group("Discovery")
+    discovery.add_argument(
         "-b",
         "--branch",
         dest="branches",
         action="append",
-        help="additional branch names to check for, e.g. `-b dev -b prod`. The default branches (`main`, `master`, `staging`, `production`, `development`) are always checked.",
+        metavar="BRANCH",
+        help="additional branch to probe; repeatable",
     )
-    parser.add_argument(
+
+    output = parser.add_argument_group("Output")
+    output.add_argument(
         "--no-color",
         action="store_true",
-        help="disable ANSI colors in terminal output",
+        help="disable terminal colors",
     )
-    parser.add_argument(
+    output.add_argument(
         "-v",
         "--verbose",
         action="store_true",
-        help="show skipped files and expected HTTP 404 responses",
+        help="show every response and skipped file",
     )
     args = parser.parse_args()
     configure_console(args.no_color, args.verbose)

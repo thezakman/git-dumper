@@ -4,59 +4,44 @@ A tool to dump a git repository from a website.
 
 ## Install
 
-This can be installed easily with [`uv`](https://docs.astral.sh/uv/):
+Python 3.9 or newer is required. For an isolated command-line installation,
+install this fork directly from GitHub with `pipx`:
+
 ```bash
-uv tool install git-dumper
+pipx install git+https://github.com/thezakman/git-dumper.git
 ```
 
-Alternatively, you can install it via pip. Note that modern Python environments may require you to use a virtual environment or the --user flag to avoid conflicts:
-```bash
-# Using a virtual environment
-python3 -m venv .venv
-source .venv/bin/activate
-pip install git-dumper
+The equivalent commands for `pip` and [`uv`](https://docs.astral.sh/uv/) are:
 
-# OR using the --user flag
-pip install --user git-dumper
+```bash
+python -m pip install git+https://github.com/thezakman/git-dumper.git
+uv tool install git+https://github.com/thezakman/git-dumper.git
 ```
+
+From a local checkout:
+
+```bash
+pipx install .
+# or
+python -m pip install .
+# or
+uv tool install .
+```
+
+> [!NOTE]
+> The `git-dumper` name on PyPI belongs to the upstream project. Until this
+> fork has a distinct PyPI distribution name or upstream publishing access,
+> `pip install git-dumper` installs the upstream release. Use the GitHub URL
+> above to install this fork.
 
 ## Usage
 
+```text
+git-dumper [OPTIONS] URL DIR
 ```
-usage: git-dumper [options] URL DIR
 
-Dump a git repository from a website.
-
-positional arguments:
-  URL                   url
-  DIR                   output directory
-
-optional arguments:
-  -h, --help            show this help message and exit
-  --proxy PROXY         use the specified proxy
-  -X METHOD, --method METHOD
-                        HTTP method to use for all requests (e.g. GET, POST)
-  --any-status          accept any HTTP status code as long as the body is
-                        non-empty and not HTML (e.g. targets that return 500
-                        but still serve content)
-  -j JOBS, --jobs JOBS  number of simultaneous requests
-  -r RETRY, --retry RETRY
-                        number of request attempts before giving up
-  -t TIMEOUT, --timeout TIMEOUT
-                        maximum time in seconds before giving up
-  -u USER_AGENT, --user-agent USER_AGENT
-                        user-agent to use for requests
-  -H HEADER, --header HEADER
-                        additional http headers, e.g `NAME=VALUE`
-  --client-cert-p12 CLIENT_CERT_P12
-                        client certificate in PKCS#12 format
-  --client-cert-p12-password CLIENT_CERT_P12_PASSWORD
-                        password for the client certificate
-  -b BRANCH, --branch BRANCH
-                        additional branch name to check for (repeatable)
-  --no-color            disable ANSI colors in terminal output
-  -v, --verbose         show skipped files and expected HTTP 404 responses
-```
+Run `git-dumper --help` for the complete, colorized option reference and
+`git-dumper --version` to show the installed release.
 
 ### Example
 
@@ -93,8 +78,9 @@ git-dumper --any-status http://website.com/.git ~/website
 Colors are enabled automatically in interactive terminals and disabled when
 output is redirected. Set `NO_COLOR=1` or pass `--no-color` to disable colors.
 The default output uses a live progress bar and summarizes each download stage.
-Use `--verbose` to replace the progress bar with each HTTP response and skipped
-file, including expected `404` responses.
+The label follows the path most recently started by the worker pool while the
+counter tracks completed paths. Use `--verbose` to replace the progress bar
+with each HTTP response and skipped file, including expected `404` responses.
 
 
 ### Disclaimer
@@ -104,16 +90,28 @@ file, including expected `404` responses.
 You should know that if the repository you are downloading is controlled by an attacker,
 this could lead to remote code execution on your machine.
 
-## Build from source
+## Build and validate
 
-Simply install the dependencies with pip:
-```
-pip install -r requirements.txt
+Install the development tools, then build both supported distribution formats:
+
+```bash
+python -m pip install -e ".[dev]"
+python -m build
+python -m twine check dist/*
 ```
 
-Then, simply use:
+Install the generated wheel exactly as an end user would:
+
+```bash
+python -m pip install --force-reinstall dist/git_dumper-1.1.0-py3-none-any.whl
+git-dumper --version
 ```
-./git_dumper.py http://website.com/.git ~/website
+
+The Docker image uses the same package metadata and console entry point:
+
+```bash
+docker compose build
+docker compose run --rm git-dumper --help
 ```
 
 ## How does it work?

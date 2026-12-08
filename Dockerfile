@@ -6,8 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
-COPY git_dumper.py /app/git_dumper.py
+COPY pyproject.toml README.md LICENSE git_dumper.py ./
+RUN pip install --no-cache-dir .
 
-ENTRYPOINT ["python", "/app/git_dumper.py"]
+ENTRYPOINT ["git-dumper"]

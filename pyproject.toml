@@ -1,3 +1,61 @@
 [build-system]
-requires = ["setuptools>=42"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
+
+[project]
+name = "git-dumper"
+version = "1.1.0"
+description = "Recover an exposed Git repository from a web server"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Maxime Arthaud", email = "maxime@arthaud.me" },
+]
+maintainers = [
+    { name = "thezakman" },
+]
+keywords = ["git", "repository", "recovery", "security", "pentest", "ctf"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+    "Topic :: Software Development :: Version Control :: Git",
+]
+dependencies = [
+    "PySocks>=1.7.1",
+    "requests>=2.31",
+    "beautifulsoup4>=4.12",
+    "dulwich>=0.24.8",
+    "requests-pkcs12>=1.24",
+    "rich>=13.7",
+    "rich-argparse>=1.8",
+]
+
+[project.optional-dependencies]
+dev = [
+    "build>=1.2.2",
+    "twine>=6.2",
+]
+
+[project.scripts]
+git-dumper = "git_dumper:main"
+
+[project.urls]
+Homepage = "https://github.com/thezakman/git-dumper"
+Repository = "https://github.com/thezakman/git-dumper.git"
+Issues = "https://github.com/thezakman/git-dumper/issues"
+
+[tool.setuptools]
+py-modules = ["git_dumper"]
