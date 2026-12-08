@@ -18,6 +18,7 @@ import dulwich.objects
 import dulwich.pack
 import requests
 import socks
+import urllib3
 from rich.console import Console
 from rich.progress import (
     BarColumn,
@@ -104,11 +105,17 @@ def stage(title):
     printf("\n%s\n", styled(title, Color.BOLD, Color.BLUE))
 
 
-def print_header(url, directory, jobs, timeout):
+def print_header(url, directory, jobs, timeout, insecure=False):
     printf("%s\n", styled("git-dumper", Color.BOLD, Color.CYAN))
     printf("  %s %s\n", styled("%-9s" % "target", Color.DIM), url)
     printf("  %s %s\n", styled("%-9s" % "output", Color.DIM), directory)
     printf("  %s %d workers, %ds timeout\n", styled("%-9s" % "runtime", Color.DIM), jobs, timeout)
+    if insecure:
+        printf(
+            "  %s %s\n",
+            styled("%-9s" % "TLS", Color.DIM),
+            styled("certificate verification disabled", Color.YELLOW, Color.BOLD),
+        )
 
 
 def format_size(size):
@@ -454,9 +461,21 @@ def process_tasks(
     return num_failed_tasks
 
 
-def create_session(url, retry, http_headers, client_cert_p12, client_cert_p12_password):
+def create_session(
+    url,
+    retry,
+    http_headers,
+    client_cert_p12,
+    client_cert_p12_password,
+    insecure=False,
+):
     session = requests.Session()
     session.headers = http_headers
+    session.verify = not insecure
+    if insecure:
+        # Worker processes create their own sessions, so suppress the warning
+        # here instead of relying on configuration in the parent process.
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     if client_cert_p12:
         try:
             from requests_pkcs12 import Pkcs12Adapter
@@ -474,10 +493,42 @@ def create_session(url, retry, http_headers, client_cert_p12, client_cert_p12_pa
 class DownloadWorker(Worker):
     """ Download a list of files """
 
-    def init(self, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
-        self.session = create_session(url, retry, http_headers, client_cert_p12, client_cert_p12_password)
+    def init(
+        self,
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12=None,
+        client_cert_p12_password=None,
+        method="GET",
+        any_status=False,
+        insecure=False,
+    ):
+        self.session = create_session(
+            url,
+            retry,
+            http_headers,
+            client_cert_p12,
+            client_cert_p12_password,
+            insecure=insecure,
+        )
 
-    def do_task(self, filepath, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
+    def do_task(
+        self,
+        filepath,
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12=None,
+        client_cert_p12_password=None,
+        method="GET",
+        any_status=False,
+        insecure=False,
+    ):
         if os.path.isfile(os.path.join(directory, filepath)):
             print_skipped(filepath)
             return []
@@ -511,7 +562,20 @@ class DownloadWorker(Worker):
 class RecursiveDownloadWorker(DownloadWorker):
     """ Download a directory recursively """
 
-    def do_task(self, filepath, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
+    def do_task(
+        self,
+        filepath,
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12=None,
+        client_cert_p12_password=None,
+        method="GET",
+        any_status=False,
+        insecure=False,
+    ):
         if os.path.isfile(os.path.join(directory, filepath)):
             print_skipped(filepath)
             return []
@@ -572,7 +636,20 @@ class RecursiveDownloadWorker(DownloadWorker):
 class FindRefsWorker(DownloadWorker):
     """ Find refs/ """
 
-    def do_task(self, filepath, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
+    def do_task(
+        self,
+        filepath,
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12=None,
+        client_cert_p12_password=None,
+        method="GET",
+        any_status=False,
+        insecure=False,
+    ):
         response = self.session.request(
             method, "%s/%s" % (url, filepath), allow_redirects=False, timeout=timeout
         )
@@ -607,7 +684,20 @@ class FindRefsWorker(DownloadWorker):
 class FindObjectsWorker(DownloadWorker):
     """ Find objects """
 
-    def do_task(self, obj, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
+    def do_task(
+        self,
+        obj,
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12=None,
+        client_cert_p12_password=None,
+        method="GET",
+        any_status=False,
+        insecure=False,
+    ):
         filepath = ".git/objects/%s/%s" % (obj[:2], obj[2:])
 
         if os.path.isfile(os.path.join(directory, filepath)):
@@ -681,7 +771,20 @@ def checkout_repository(directory, environment):
     return result.returncode
 
 
-def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
+def fetch_git(
+    url,
+    directory,
+    jobs,
+    retry,
+    timeout,
+    http_headers,
+    branches=None,
+    client_cert_p12=None,
+    client_cert_p12_password=None,
+    method="GET",
+    any_status=False,
+    insecure=False,
+):
     """ Dump a git repository into the output directory """
 
     assert os.path.isdir(directory), "%s is not a directory" % directory
@@ -699,10 +802,17 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         url = url[:-4]
     url = url.rstrip("/")
 
-    print_header(url, directory, jobs, timeout)
+    print_header(url, directory, jobs, timeout, insecure)
 
     try:
-        session = create_session(url, retry, http_headers, client_cert_p12, client_cert_p12_password)
+        session = create_session(
+            url,
+            retry,
+            http_headers,
+            client_cert_p12,
+            client_cert_p12_password,
+            insecure,
+        )
     except (RuntimeError, OSError, ValueError) as error:
         log("error", "Unable to configure the HTTP session: %s", error)
         return 1
@@ -721,6 +831,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
     except requests.exceptions.SSLError as error:
         log("error", "TLS handshake failed: %s", error)
         log("info", "For a private CA, set REQUESTS_CA_BUNDLE to its PEM bundle")
+        log("info", "Use -k/--insecure to bypass certificate verification")
         return 1
     except requests.RequestException as error:
         log("error", "Unable to connect to %s: %s", url, error)
@@ -753,6 +864,18 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         )
 
     worker_failures = 0
+    worker_args = (
+        url,
+        directory,
+        retry,
+        timeout,
+        http_headers,
+        client_cert_p12,
+        client_cert_p12_password,
+        method,
+        any_status,
+        insecure,
+    )
 
     # check for directory listing
     try:
@@ -778,7 +901,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
             [".git/", ".gitignore"],
             RecursiveDownloadWorker,
             jobs,
-            args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+            args=worker_args,
             description="Downloading",
         )
         checkout_result = checkout_repository(directory, environment)
@@ -815,7 +938,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         tasks,
         DownloadWorker,
         jobs,
-        args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+        args=worker_args,
         description="Downloading",
     )
 
@@ -886,7 +1009,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         tasks,
         FindRefsWorker,
         jobs,
-        args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+        args=worker_args,
         description="Discovering",
     )
 
@@ -910,7 +1033,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         tasks,
         DownloadWorker,
         jobs,
-        args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+        args=worker_args,
         description="Downloading",
     )
 
@@ -989,7 +1112,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         objs,
         FindObjectsWorker,
         jobs,
-        args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+        args=worker_args,
         tasks_done=packed_objs,
         description="Downloading",
     )
@@ -1062,6 +1185,12 @@ def main():
         "--any-status",
         action="store_true",
         help="accept non-200 responses with a non-empty, non-HTML body",
+    )
+    http.add_argument(
+        "-k",
+        "--insecure",
+        action="store_true",
+        help="disable TLS certificate verification",
     )
     http.add_argument("--client-cert-p12", metavar="FILE", help="PKCS#12 client certificate")
     http.add_argument(
@@ -1210,11 +1339,12 @@ def main():
             args.retry,
             args.timeout,
             http_headers,
-            args.branches,
-            args.client_cert_p12,
-            args.client_cert_p12_password,
-            args.method,
-            args.any_status,
+            branches=args.branches,
+            client_cert_p12=args.client_cert_p12,
+            client_cert_p12_password=args.client_cert_p12_password,
+            method=args.method,
+            any_status=args.any_status,
+            insecure=args.insecure,
         )
     )
 

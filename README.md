@@ -73,6 +73,19 @@ body is non-empty and not HTML:
 git-dumper --any-status http://website.com/.git ~/website
 ```
 
+#### Invalid TLS certificates
+
+TLS certificate verification is enabled by default. For an authorized target
+with an expired or self-signed certificate, use `-k`/`--insecure` to continue:
+
+```
+git-dumper -k https://website.com/.git ~/website
+```
+
+This option disables certificate verification for every request in that run.
+For a private certificate authority, prefer setting `REQUESTS_CA_BUNDLE` to its
+PEM bundle instead.
+
 #### Console output
 
 Colors are enabled automatically in interactive terminals and disabled when
@@ -103,7 +116,7 @@ python -m twine check dist/*
 Install the generated wheel exactly as an end user would:
 
 ```bash
-python -m pip install --force-reinstall dist/git_dumper-1.1.0-py3-none-any.whl
+python -m pip install --force-reinstall dist/git_dumper-1.2.0-py3-none-any.whl
 git-dumper --version
 ```
 
