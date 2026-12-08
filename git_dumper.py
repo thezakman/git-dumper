@@ -8,16 +8,43 @@ import re
 import socket
 import subprocess
 import sys
+import time
 import traceback
 import urllib.parse
-import urllib3
 import bs4
 import dulwich.index
 import dulwich.objects
 import dulwich.pack
 import requests
 import socks
-from requests_pkcs12 import Pkcs12Adapter
+from rich.console import Console
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TextColumn,
+    TimeElapsedColumn,
+)
+
+
+_COLOR_ENABLED = (
+    sys.stdout.isatty()
+    and "NO_COLOR" not in os.environ
+    and os.environ.get("GIT_DUMPER_NO_COLOR") != "1"
+)
+_VERBOSE = os.environ.get("GIT_DUMPER_VERBOSE") == "1"
+
+
+class Color:
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[31m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    BLUE = "\033[34m"
+    CYAN = "\033[36m"
 
 
 def printf(fmt, *args, file=sys.stdout):
@@ -28,11 +55,124 @@ def printf(fmt, *args, file=sys.stdout):
     file.flush()
 
 
+def configure_console(no_color=False, verbose=False):
+    """Configure terminal styling before worker processes are started."""
+    global _COLOR_ENABLED, _VERBOSE
+    if no_color:
+        os.environ["GIT_DUMPER_NO_COLOR"] = "1"
+    else:
+        os.environ.pop("GIT_DUMPER_NO_COLOR", None)
+    if verbose:
+        os.environ["GIT_DUMPER_VERBOSE"] = "1"
+    else:
+        os.environ.pop("GIT_DUMPER_VERBOSE", None)
+    _COLOR_ENABLED = not no_color and "NO_COLOR" not in os.environ and sys.stdout.isatty()
+    _VERBOSE = verbose
+
+
+def styled(text, *styles):
+    if not _COLOR_ENABLED:
+        return str(text)
+    return "%s%s%s" % ("".join(styles), text, Color.RESET)
+
+
+def log(level, fmt, *args, file=None):
+    if file is None:
+        file = sys.stderr if level == "error" else sys.stdout
+
+    markers = {
+        "info": ("*", Color.CYAN),
+        "success": ("+", Color.GREEN),
+        "warning": ("!", Color.YELLOW),
+        "error": ("x", Color.RED),
+    }
+    marker, color = markers[level]
+    message = fmt % args if args else fmt
+    printf("%s %s\n", styled("[%s]" % marker, color, Color.BOLD), message, file=file)
+
+
+def stage(title):
+    printf("\n%s\n", styled(title, Color.BOLD, Color.BLUE))
+
+
+def print_header(url, directory, jobs, timeout):
+    printf("%s\n", styled("git-dumper", Color.BOLD, Color.CYAN))
+    printf("  %s %s\n", styled("%-9s" % "target", Color.DIM), url)
+    printf("  %s %s\n", styled("%-9s" % "output", Color.DIM), directory)
+    printf("  %s %d workers, %ds timeout\n", styled("%-9s" % "runtime", Color.DIM), jobs, timeout)
+
+
+def format_size(size):
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024 or unit == "GiB":
+            return "%.1f %s" % (value, unit) if unit != "B" else "%d B" % value
+        value /= 1024
+
+
+def directory_stats(directory):
+    file_count = 0
+    total_size = 0
+    for dirpath, _, filenames in os.walk(directory):
+        for filename in filenames:
+            filepath = os.path.join(dirpath, filename)
+            try:
+                total_size += os.path.getsize(filepath)
+                file_count += 1
+            except OSError:
+                pass
+    return file_count, total_size
+
+
+def print_summary(directory, started_at, checkout_ok):
+    file_count, total_size = directory_stats(directory)
+    elapsed = time.monotonic() - started_at
+    noun = "file" if file_count == 1 else "files"
+    if checkout_ok:
+        result = styled("Dump complete", Color.BOLD, Color.GREEN)
+    else:
+        result = styled("Dump complete with warnings", Color.BOLD, Color.YELLOW)
+    printf(
+        "\n%s  %d %s, %s in %.1fs\n",
+        result,
+        file_count,
+        noun,
+        format_size(total_size),
+        elapsed,
+    )
+    printf("%s\n", styled(directory, Color.DIM))
+
+
+def print_http_result(filepath, response, detail=None, verbose_only=False):
+    status = response.status_code
+    if not _VERBOSE and (verbose_only or status == 404):
+        return
+
+    if 200 <= status < 300:
+        color = Color.GREEN
+    elif 300 <= status < 400:
+        color = Color.CYAN
+    elif status == 404:
+        color = Color.DIM
+    else:
+        color = Color.YELLOW
+
+    suffix = ""
+    if detail:
+        suffix = "  %s" % styled(detail, Color.DIM)
+    printf("  %s  %s%s\n", styled("%3d" % status, color, Color.BOLD), filepath, suffix)
+
+
+def print_skipped(filepath):
+    if _VERBOSE:
+        printf("  %s  %s\n", styled("skip", Color.DIM), filepath)
+
+
 def is_html(response):
     """ Return True if the response is a HTML webpage """
     return (
         "Content-Type" in response.headers
-        and "text/html" in response.headers["Content-Type"]
+        and "text/html" in response.headers["Content-Type"].lower()
     )
 
 
@@ -56,7 +196,10 @@ def get_indexed_files(response):
     files = []
 
     for link in html.find_all("a"):
-        url = urllib.parse.urlparse(link.get("href"))
+        href = link.get("href")
+        if not href:
+            continue
+        url = urllib.parse.urlparse(href)
 
         if (
             url.path
@@ -71,24 +214,19 @@ def get_indexed_files(response):
 
 def verify_response(response, any_status=False):
     if not any_status and response.status_code != 200:
-        return (
-            False,
-            "[-] %s/%s responded with status code {code}\n".format(
-                code=response.status_code
-            ),
-        )
+        return False, "HTTP %d" % response.status_code
     elif (
         "Content-Length" in response.headers
-        and response.headers["Content-Length"] == 0
+        and response.headers["Content-Length"] == "0"
     ):
-        return False, "[-] %s/%s responded with a zero-length body\n"
+        return False, "empty response"
     elif (
         "Content-Type" in response.headers
-        and "text/html" in response.headers["Content-Type"]
+        and "text/html" in response.headers["Content-Type"].lower()
     ):
-        return False, "[-] %s/%s responded with HTML\n"
+        return False, "HTML response"
     else:
-        return True, True
+        return True, None
 
 
 def create_intermediate_dirs(path):
@@ -120,9 +258,7 @@ def get_referenced_sha1(obj_file):
     elif isinstance(obj_file, dulwich.objects.Tag):
         pass
     else:
-        printf(
-            "error: unexpected object type: %r\n" % obj_file, file=sys.stderr
-        )
+        log("error", "Unexpected Git object type: %r", obj_file)
         sys.exit(1)
 
     return objs
@@ -151,16 +287,22 @@ class Worker(multiprocessing.Process):
 
             try:
                 result = self.do_task(task, *self.args)
+                failed = False
+            except requests.RequestException as error:
+                log("error", "Request failed for %s: %s", task, error)
+                result = []
+                failed = True
             except Exception:
-                printf("Task %s raised exception:\n", task, file=sys.stderr)
+                log("error", "Task %s raised an unexpected exception", task)
                 traceback.print_exc()
                 result = []
+                failed = True
 
             assert isinstance(
                 result, list
             ), "do_task() should return a list of tasks"
 
-            self.tasks_done.put(result)
+            self.tasks_done.put((result, failed))
 
     def init(self, *args):
         raise NotImplementedError
@@ -169,11 +311,19 @@ class Worker(multiprocessing.Process):
         raise NotImplementedError
 
 
-def process_tasks(initial_tasks, worker, jobs, args=(), tasks_done=None):
+def process_tasks(
+    initial_tasks,
+    worker,
+    jobs,
+    args=(),
+    tasks_done=None,
+    description="Processing",
+):
     """ Process tasks in parallel """
 
     if not initial_tasks:
-        return
+        log("info", "No matching paths discovered")
+        return 0
 
     tasks_seen = set(tasks_done) if tasks_done else set()
     pending_tasks = multiprocessing.Queue()
@@ -189,6 +339,12 @@ def process_tasks(initial_tasks, worker, jobs, args=(), tasks_done=None):
             num_pending_tasks += 1
             tasks_seen.add(task)
 
+    if num_pending_tasks == 0:
+        log("info", "All discovered paths are already available")
+        return 0
+
+    num_total_tasks = num_pending_tasks
+
     # initialize processes
     processes = [worker(pending_tasks, tasks_done, args) for _ in range(jobs)]
 
@@ -197,17 +353,45 @@ def process_tasks(initial_tasks, worker, jobs, args=(), tasks_done=None):
         p.start()
 
     # collect task results
-    while num_pending_tasks > 0:
-        task_result = tasks_done.get(block=True)
-        num_pending_tasks -= 1
+    progress = Progress(
+        SpinnerColumn(style="cyan"),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(
+            bar_width=None,
+            style="blue",
+            complete_style="green",
+            finished_style="green",
+        ),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=Console(
+            force_terminal=sys.stdout.isatty(),
+            no_color=not _COLOR_ENABLED,
+        ),
+        disable=not sys.stdout.isatty() or _VERBOSE,
+        expand=True,
+    )
 
-        for task in task_result:
-            assert task is not None
+    num_processed_tasks = 0
+    num_failed_tasks = 0
+    with progress:
+        progress_task = progress.add_task(description, total=num_total_tasks)
+        while num_pending_tasks > 0:
+            task_result, failed = tasks_done.get(block=True)
+            num_pending_tasks -= 1
+            num_processed_tasks += 1
+            num_failed_tasks += int(failed)
+            progress.update(progress_task, advance=1)
 
-            if task not in tasks_seen:
-                pending_tasks.put(task)
-                num_pending_tasks += 1
-                tasks_seen.add(task)
+            for task in task_result:
+                assert task is not None
+
+                if task not in tasks_seen:
+                    pending_tasks.put(task)
+                    num_pending_tasks += 1
+                    num_total_tasks += 1
+                    tasks_seen.add(task)
+                    progress.update(progress_task, total=num_total_tasks)
 
     # send termination signal (task=None)
     for _ in range(jobs):
@@ -217,22 +401,44 @@ def process_tasks(initial_tasks, worker, jobs, args=(), tasks_done=None):
     for p in processes:
         p.join()
 
+    if num_failed_tasks:
+        log(
+            "warning",
+            "%d paths processed, %d failed",
+            num_processed_tasks,
+            num_failed_tasks,
+        )
+    else:
+        log("success", "%d paths processed", num_processed_tasks)
+    return num_failed_tasks
+
+
+def create_session(url, retry, http_headers, client_cert_p12, client_cert_p12_password):
+    session = requests.Session()
+    session.headers = http_headers
+    if client_cert_p12:
+        try:
+            from requests_pkcs12 import Pkcs12Adapter
+        except ImportError as error:
+            raise RuntimeError("PKCS#12 support requires requests-pkcs12") from error
+        session.mount(url, Pkcs12Adapter(
+            pkcs12_filename=client_cert_p12,
+            pkcs12_password=client_cert_p12_password,
+        ))
+    else:
+        session.mount(url, requests.adapters.HTTPAdapter(max_retries=retry))
+    return session
+
 
 class DownloadWorker(Worker):
     """ Download a list of files """
 
     def init(self, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
-        self.session = requests.Session()
-        self.session.verify = False
-        self.session.headers = http_headers
-        if client_cert_p12:
-            self.session.mount(url, Pkcs12Adapter(pkcs12_filename=client_cert_p12, pkcs12_password=client_cert_p12_password))
-        else:
-            self.session.mount(url, requests.adapters.HTTPAdapter(max_retries=retry))
+        self.session = create_session(url, retry, http_headers, client_cert_p12, client_cert_p12_password)
 
     def do_task(self, filepath, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
         if os.path.isfile(os.path.join(directory, filepath)):
-            printf("[-] Already downloaded %s/%s\n", url, filepath)
+            print_skipped(filepath)
             return []
 
         with closing(
@@ -244,16 +450,10 @@ class DownloadWorker(Worker):
                 timeout=timeout,
             )
         ) as response:
-            printf(
-                "[-] Fetching %s/%s [%d]\n",
-                url,
-                filepath,
-                response.status_code,
-            )
-
             valid, error_message = verify_response(response, any_status)
+            detail = error_message if response.status_code == 200 else None
+            print_http_result(filepath, response, detail, verbose_only=True)
             if not valid:
-                printf(error_message, url, filepath, file=sys.stderr)
                 return []
 
             abspath = os.path.abspath(os.path.join(directory, filepath))
@@ -272,7 +472,7 @@ class RecursiveDownloadWorker(DownloadWorker):
 
     def do_task(self, filepath, url, directory, retry, timeout, http_headers, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
         if os.path.isfile(os.path.join(directory, filepath)):
-            printf("[-] Already downloaded %s/%s\n", url, filepath)
+            print_skipped(filepath)
             return []
 
         with closing(
@@ -284,21 +484,26 @@ class RecursiveDownloadWorker(DownloadWorker):
                 timeout=timeout,
             )
         ) as response:
-            printf(
-                "[-] Fetching %s/%s [%d]\n",
-                url,
-                filepath,
-                response.status_code,
-            )
-
             if (
                 response.status_code in (301, 302)
                 and "Location" in response.headers
                 and response.headers["Location"].endswith(filepath + "/")
             ):
+                print_http_result(
+                    filepath,
+                    response,
+                    "directory redirect",
+                    verbose_only=True,
+                )
                 return [filepath + "/"]
 
             if filepath.endswith("/"):  # directory index
+                print_http_result(
+                    filepath,
+                    response,
+                    "directory index",
+                    verbose_only=True,
+                )
                 assert is_html(response)
 
                 return [
@@ -307,8 +512,9 @@ class RecursiveDownloadWorker(DownloadWorker):
                 ]
             else:  # file
                 valid, error_message = verify_response(response, any_status)
+                detail = error_message if response.status_code == 200 else None
+                print_http_result(filepath, response, detail, verbose_only=True)
                 if not valid:
-                    printf(error_message, url, filepath, file=sys.stderr)
                     return []
 
                 abspath = os.path.abspath(os.path.join(directory, filepath))
@@ -329,13 +535,11 @@ class FindRefsWorker(DownloadWorker):
         response = self.session.request(
             method, "%s/%s" % (url, filepath), allow_redirects=False, timeout=timeout
         )
-        printf(
-            "[-] Fetching %s/%s [%d]\n", url, filepath, response.status_code
-        )
 
         valid, error_message = verify_response(response, any_status)
+        detail = error_message if response.status_code == 200 else None
+        print_http_result(filepath, response, detail, verbose_only=True)
         if not valid:
-            printf(error_message, url, filepath, file=sys.stderr)
             return []
 
         abspath = os.path.abspath(os.path.join(directory, filepath))
@@ -366,7 +570,7 @@ class FindObjectsWorker(DownloadWorker):
         filepath = ".git/objects/%s/%s" % (obj[:2], obj[2:])
 
         if os.path.isfile(os.path.join(directory, filepath)):
-            printf("[-] Already downloaded %s/%s\n", url, filepath)
+            print_skipped(filepath)
         else:
             response = self.session.request(
                 method,
@@ -374,16 +578,10 @@ class FindObjectsWorker(DownloadWorker):
                 allow_redirects=False,
                 timeout=timeout,
             )
-            printf(
-                "[-] Fetching %s/%s [%d]\n",
-                url,
-                filepath,
-                response.status_code,
-            )
-
             valid, error_message = verify_response(response, any_status)
+            detail = error_message if response.status_code == 200 else None
+            print_http_result(filepath, response, detail, verbose_only=True)
             if not valid:
-                printf(error_message, url, filepath, file=sys.stderr)
                 return []
 
             abspath = os.path.abspath(os.path.join(directory, filepath))
@@ -409,9 +607,37 @@ def sanitize_file(filepath):
         content = f.read()
         modified_content = re.sub(UNSAFE, r'# \g<0>', content, flags=re.IGNORECASE)
         if content != modified_content:
-            printf("Warning: '%s' file was altered\n" % filepath)
+            log("warning", "Disabled unsafe commands in %s", filepath)
             f.seek(0)
             f.write(modified_content)
+            f.truncate()
+
+
+def checkout_repository(directory, environment):
+    """Sanitize Git configuration and restore the repository working tree."""
+    stage("Restore working tree")
+    config_path = os.path.join(directory, ".git", "config")
+    if os.path.isfile(config_path):
+        sanitize_file(config_path)
+    else:
+        log("warning", "Git configuration was not recovered")
+
+    result = subprocess.run(
+        ["git", "checkout", "."],
+        cwd=directory,
+        env=environment,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode == 0:
+        log("success", "Working tree restored")
+    else:
+        reason = result.stderr.strip().splitlines()
+        detail = reason[-1] if reason else "git checkout exited with status %d" % result.returncode
+        log("warning", "Working tree could not be fully restored: %s", detail)
+
+    return result.returncode
 
 
 def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None, client_cert_p12=None, client_cert_p12_password=None, method="GET", any_status=False):
@@ -422,17 +648,8 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
     assert retry >= 1, "invalid number of retries"
     assert timeout >= 1, "invalid timeout"
 
-    session = requests.Session()
-    session.verify = False
-    session.headers = http_headers
-    if client_cert_p12:
-        session.mount(url, Pkcs12Adapter(pkcs12_filename=client_cert_p12, pkcs12_password=client_cert_p12_password))
-    else:
-        session.mount(url, requests.adapters.HTTPAdapter(max_retries=retry))
-    if os.listdir(directory):
-        printf("Warning: Destination '%s' is not empty\n", directory)
-
-    # find base url
+    started_at = time.monotonic()
+    directory = os.path.abspath(directory)
     url = url.rstrip("/")
     if url.endswith("HEAD"):
         url = url[:-4]
@@ -441,70 +658,98 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         url = url[:-4]
     url = url.rstrip("/")
 
-    # check for /.git/HEAD
+    print_header(url, directory, jobs, timeout)
+
     try:
-        printf("[-] Testing %s/.git/HEAD ", url)
+        session = create_session(url, retry, http_headers, client_cert_p12, client_cert_p12_password)
+    except (RuntimeError, OSError, ValueError) as error:
+        log("error", "Unable to configure the HTTP session: %s", error)
+        return 1
+    if os.listdir(directory):
+        log("warning", "Destination is not empty; existing files will be preserved")
+
+    # check for /.git/HEAD
+    stage("Check repository exposure")
+    try:
         response = session.request(
             method,
             "%s/.git/HEAD" % url,
             timeout=timeout,
             allow_redirects=False
         )
-    except Exception as e:
-        printf("\nerror: Unable to connect to %s. Error: %s\n", url, e)
+    except requests.exceptions.SSLError as error:
+        log("error", "TLS handshake failed: %s", error)
+        log("info", "For a private CA, set REQUESTS_CA_BUNDLE to its PEM bundle")
         return 1
-
-    printf("[%d]\n", response.status_code)
+    except requests.RequestException as error:
+        log("error", "Unable to connect to %s: %s", url, error)
+        return 1
 
     valid, error_message = verify_response(response, any_status)
+    detail = error_message if response.status_code == 200 else None
+    print_http_result(".git/HEAD", response, detail)
     if not valid:
-        printf(error_message, url, "/.git/HEAD", file=sys.stderr)
+        log("error", "The repository HEAD could not be retrieved")
         return 1
     elif not re.match(r"^(ref:.*|[0-9a-f]{40}$)", response.text.strip()):
-        printf(
-            "error: %s/.git/HEAD is not a git HEAD file\n",
-            url,
-            file=sys.stderr,
-        )
+        log("error", "%s/.git/HEAD does not contain a valid Git HEAD", url)
         return 1
 
     # set up environment to ensure proxy usage
     environment = os.environ.copy()
     configured_proxy = socks.getdefaultproxy()
     if configured_proxy is not None:
-        proxy_types = ["http", "socks4h", "socks5h"]
-        environment["ALL_PROXY"] = f"http.proxy={proxy_types[configured_proxy[0]]}://{configured_proxy[1]}:{configured_proxy[2]}"
+        proxy_types = {
+            socks.PROXY_TYPE_HTTP: "http",
+            socks.PROXY_TYPE_SOCKS4: "socks4h",
+            socks.PROXY_TYPE_SOCKS5: "socks5h",
+        }
+        proxy_scheme = proxy_types[configured_proxy[0]]
+        environment["ALL_PROXY"] = "%s://%s:%s" % (
+            proxy_scheme,
+            configured_proxy[1],
+            configured_proxy[2],
+        )
+
+    worker_failures = 0
 
     # check for directory listing
-    printf("[-] Testing %s/.git/ ", url)
-    response = session.request(method, "%s/.git/" % url, allow_redirects=False)
-    printf("[%d]\n", response.status_code)
-
+    try:
+        response = session.request(
+            method,
+            "%s/.git/" % url,
+            allow_redirects=False,
+            timeout=timeout,
+        )
+        print_http_result(".git/", response, "directory listing probe")
+    except requests.RequestException as error:
+        log("warning", "Directory listing probe failed: %s", error)
+        response = None
 
     if (
-        (response.status_code == 200 or any_status)
+        response is not None
+        and (response.status_code == 200 or any_status)
         and is_html(response)
         and "HEAD" in get_indexed_files(response)
     ):
-        printf("[-] Fetching .git recursively\n")
-        process_tasks(
+        stage("Download exposed Git directory")
+        worker_failures += process_tasks(
             [".git/", ".gitignore"],
             RecursiveDownloadWorker,
             jobs,
             args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+            description="Downloading repository",
         )
-
-        os.chdir(directory)
-
-        printf("[-] Sanitizing .git/config\n")
-        sanitize_file(".git/config")
-
-        printf("[-] Running git checkout .\n")
-        subprocess.check_call(["git", "checkout", "."], env=environment)
+        checkout_result = checkout_repository(directory, environment)
+        print_summary(
+            directory,
+            started_at,
+            checkout_result == 0 and worker_failures == 0,
+        )
         return 0
 
     # no directory listing
-    printf("[-] Fetching common files\n")
+    stage("Download common Git files")
     tasks = [
         ".gitignore",
         ".git/COMMIT_EDITMSG",
@@ -525,15 +770,16 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
         ".git/info/exclude",
         ".git/objects/info/packs",
     ]
-    process_tasks(
+    worker_failures += process_tasks(
         tasks,
         DownloadWorker,
         jobs,
         args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+        description="Downloading common files",
     )
 
     # find refs
-    printf("[-] Finding refs/\n")
+    stage("Discover references")
     tasks = [
         ".git/FETCH_HEAD",
         ".git/HEAD",
@@ -582,7 +828,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
     if branches:
         for branch in branches:
             if not re.match(r'^[A-Za-z0-9\-\._]+$', branch):
-                printf("Warning: ignoring invalid branch name '%s'\n", branch)
+                log("warning", "Ignoring invalid branch name %r", branch)
                 continue
             tasks.extend(
                 [
@@ -595,15 +841,16 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
                 ]
             )
 
-    process_tasks(
+    worker_failures += process_tasks(
         tasks,
         FindRefsWorker,
         jobs,
         args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+        description="Discovering references",
     )
 
     # find packs
-    printf("[-] Finding packs\n")
+    stage("Download pack files")
     tasks = []
 
     # use .git/objects/info/packs to find packs
@@ -618,15 +865,16 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
             tasks.append(".git/objects/pack/pack-%s.idx" % sha1)
             tasks.append(".git/objects/pack/pack-%s.pack" % sha1)
 
-    process_tasks(
+    worker_failures += process_tasks(
         tasks,
         DownloadWorker,
         jobs,
         args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
+        description="Downloading packs",
     )
 
     # find objects
-    printf("[-] Finding objects\n")
+    stage("Discover Git objects")
     objs = set()
     packed_objs = set()
 
@@ -670,11 +918,7 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
             for entry in index.iterobjects():
                 objs.add(entry[1].decode())
         except Exception as e:
-            printf(
-                "[-] Skipping unparseable .git/index: %s\n",
-                e,
-                file=sys.stderr,
-            )
+            log("warning", "Skipping an unreadable .git/index: %s", e)
 
     # use packs to find more objects to fetch, and objects that are packed
     pack_file_dir = os.path.join(directory, ".git", "objects", "pack")
@@ -696,33 +940,24 @@ def fetch_git(url, directory, jobs, retry, timeout, http_headers, branches=None,
                         packed_objs.add(obj_file.sha().hexdigest())
                         objs |= set(get_referenced_sha1(obj_file))
                 except Exception as e:
-                    printf(
-                        "[-] Skipping unparseable pack %s: %s\n",
-                        filename,
-                        e,
-                        file=sys.stderr,
-                    )
+                    log("warning", "Skipping unreadable pack %s: %s", filename, e)
 
     # fetch all objects
-    printf("[-] Fetching objects\n")
-    process_tasks(
+    stage("Download Git objects")
+    worker_failures += process_tasks(
         objs,
         FindObjectsWorker,
         jobs,
         args=(url, directory, retry, timeout, http_headers, client_cert_p12, client_cert_p12_password, method, any_status),
         tasks_done=packed_objs,
+        description="Downloading objects",
     )
 
-    # git checkout
-    printf("[-] Running git checkout .\n")
-    os.chdir(directory)
-    sanitize_file(".git/config")
-
-    # ignore errors
-    subprocess.call(
-        ["git", "checkout", "."],
-        stderr=open(os.devnull, "wb"),
-        env=environment
+    checkout_result = checkout_repository(directory, environment)
+    print_summary(
+        directory,
+        started_at,
+        checkout_result == 0 and worker_failures == 0,
     )
 
     return 0
@@ -793,7 +1028,19 @@ def main():
         action="append",
         help="additional branch names to check for, e.g. `-b dev -b prod`. The default branches (`main`, `master`, `staging`, `production`, `development`) are always checked.",
     )
+    parser.add_argument(
+        "--no-color",
+        action="store_true",
+        help="disable ANSI colors in terminal output",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="show skipped files and expected HTTP 404 responses",
+    )
     args = parser.parse_args()
+    configure_console(args.no_color, args.verbose)
 
     # method
     args.method = args.method.upper()
@@ -864,8 +1111,6 @@ def main():
 
         if args.client_cert_p12_password is None:
             parser.error("client certificate password is required")
-
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
     # fetch everything
     sys.exit(

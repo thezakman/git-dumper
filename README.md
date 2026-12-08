@@ -54,6 +54,8 @@ optional arguments:
                         password for the client certificate
   -b BRANCH, --branch BRANCH
                         additional branch name to check for (repeatable)
+  --no-color            disable ANSI colors in terminal output
+  -v, --verbose         show skipped files and expected HTTP 404 responses
 ```
 
 ### Example
@@ -85,6 +87,14 @@ body is non-empty and not HTML:
 ```
 git-dumper --any-status http://website.com/.git ~/website
 ```
+
+#### Console output
+
+Colors are enabled automatically in interactive terminals and disabled when
+output is redirected. Set `NO_COLOR=1` or pass `--no-color` to disable colors.
+The default output uses a live progress bar and summarizes each download stage.
+Use `--verbose` to replace the progress bar with each HTTP response and skipped
+file, including expected `404` responses.
 
 
 ### Disclaimer

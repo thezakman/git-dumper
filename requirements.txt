@@ -3,3 +3,4 @@ requests
 beautifulsoup4
 dulwich
 requests-pkcs12
+rich>=13.7
