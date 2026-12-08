@@ -116,7 +116,7 @@ python -m twine check dist/*
 Install the generated wheel exactly as an end user would:
 
 ```bash
-python -m pip install --force-reinstall dist/git_dumper-1.2.0-py3-none-any.whl
+python -m pip install --force-reinstall dist/git_dumper-1.2.1-py3-none-any.whl
 git-dumper --version
 ```
 
